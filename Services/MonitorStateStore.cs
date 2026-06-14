@@ -68,7 +68,7 @@ public class MonitorStateStore
             _state.Wt901.Yaw = yaw;
             _state.Wt901.UltimaLectura = DateTime.Now;
             _state.Wt901.Error = null;
-            _state.Wt901.Posicion = CalcularPosicion(roll);
+            _state.Wt901.Posicion = CalcularPosicion(pitch, roll);
             _state.Wt901.Estado = "OK";
         }
     }
@@ -93,14 +93,66 @@ public class MonitorStateStore
         }
     }
 
-    private static string CalcularPosicion(double roll)
+    private static string CalcularPosicion(double pitch, double roll)
     {
-        if (roll > -30 && roll < 30)
+        // De pie / sentado / levantado al baño
+        if (roll >= 55 && roll <= 125 && pitch > -45 && pitch < 45)
+            return "DE_PIE_O_SENTADO";
+
+        // Boca arriba: roll casi plano, aunque pitch esté algo inclinado
+        if (roll > -25 && roll < 25 && pitch > -45 && pitch < 45)
             return "BOCA_ARRIBA";
 
-        if (roll >= 30)
+        // Levemente inclinado izquierda
+        if (pitch >= 45 && pitch < 65)
+            return "LEVEMENTE_IZQUIERDA";
+
+        // Levemente inclinado derecha
+        if (pitch <= -45 && pitch > -65)
+            return "LEVEMENTE_DERECHA";
+
+        // Lateral completo izquierda
+        if (pitch >= 65)
+            return "LATERAL_IZQUIERDO";
+
+        // Lateral completo derecha
+        if (pitch <= -65)
             return "LATERAL_DERECHO";
 
-        return "LATERAL_IZQUIERDO";
+        // Cabeza abajo / postura anómala
+        if (roll <= -70 && roll >= -120 && pitch > -45 && pitch < 45)
+            return "CABEZA_ABAJO";
+
+        return "INDETERMINADO";
     }
+
+    //private static string CalcularPosicion(double pitch, double roll)
+    //{
+    //    // De pie
+    //    if (roll >= 55 && roll <= 125 && pitch > -35 && pitch < 35)
+    //        return "DE_PIE_O_SENTADO";
+
+    //    // Boca arriba
+    //    if (pitch > -20 && pitch < 20 &&
+    //        roll > -20 && roll < 20)
+    //        return "BOCA_ARRIBA";
+
+    //    // Levemente inclinado izquierda
+    //    if (pitch >= 35 && pitch < 60)
+    //        return "LEVEMENTE_IZQUIERDA";
+
+    //    // Levemente inclinado derecha
+    //    if (pitch <= -35 && pitch > -60)
+    //        return "LEVEMENTE_DERECHA";
+
+    //    // Lateral completo izquierda
+    //    if (pitch >= 60)
+    //        return "LATERAL_IZQUIERDO";
+
+    //    // Lateral completo derecha
+    //    if (pitch <= -60)
+    //        return "LATERAL_DERECHO";
+
+    //    return "INDETERMINADO";
+    //}
 }

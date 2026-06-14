@@ -29,15 +29,42 @@ public class MonitorState
 
     public bool SinSenalWt901 =>
         Wt901.UltimaLectura == null ||
-        DateTime.Now.Subtract(Wt901.UltimaLectura.Value).TotalSeconds > 10;
+        DateTime.Now.Subtract(Wt901.UltimaLectura.Value).TotalSeconds > 30;
 
     public bool DatosWt901Vigentes =>
     Wt901.UltimaLectura != null &&
-    DateTime.Now.Subtract(Wt901.UltimaLectura.Value).TotalSeconds <= 10;
+    DateTime.Now.Subtract(Wt901.UltimaLectura.Value).TotalSeconds <= 30;
 
     public int? SegundosUltimaLecturaWt901 =>
     Wt901.UltimaLectura == null
         ? null
         : (int)DateTime.Now.Subtract(
             Wt901.UltimaLectura.Value).TotalSeconds;
+    public bool AlertaGeneral =>
+    NivelAlerta != "OK";
+    public string NivelAlerta
+    {
+        get
+        {
+            if (SinSenalOximetro)
+                return "SIN_OXIMETRO";
+
+            if (Oximetro.Spo2 <= 85)
+                return "SPO2_CRITICA";
+
+            if (Oximetro.Spo2 <= 89)
+                return "SPO2_ALERTA";
+
+            if (Oximetro.Spo2 <= 93)
+                return "SPO2_PRECAUCION";
+
+            if (AlertaSupino)
+                return "SUPINO";
+
+            if (SinSenalWt901)
+                return "SIN_WT901";
+
+            return "OK";
+        }
+    }
 }

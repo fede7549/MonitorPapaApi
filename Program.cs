@@ -10,11 +10,18 @@ builder.Services.AddHostedService<OximetroWorker>();
 builder.Services.AddHostedService<Wt901Worker>();
 
 // Comentar o eliminar este:
-// builder.Services.AddHostedService<BleScannerWorker>();
+//builder.Services.AddHostedService<BleScannerWorker>();
+
 
 var app = builder.Build();
 
-app.MapGet("/", () => "Monitor Papá API funcionando");
+app.UseDefaultFiles();
+app.UseStaticFiles();
+
+// Quita o comenta esta línea:
+// app.MapGet("/", () => "Monitor Papá API funcionando");
+
+app.MapGet("/api", () => "Monitor Papá API funcionando");
 
 app.MapGet("/estado", (MonitorStateStore store) =>
 {

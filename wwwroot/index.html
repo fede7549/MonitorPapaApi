@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="es">
+<head>
+    <meta charset="utf-8">
+    <title>Monitor Papá</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+
+<body class="bg-light">
+<div class="container py-4">
+
+    <h1 class="mb-4 text-center">Monitor Papá</h1>
+
+    <div id="alerta" class="alert alert-secondary text-center fs-4 fw-bold">
+        Cargando...
+    </div>
+
+    <div class="row g-3">
+        <div class="col-md-6">
+            <div class="card shadow-sm">
+                <div class="card-header fw-bold">Oxímetro</div>
+                <div class="card-body text-center">
+                    <div class="display-3 fw-bold" id="spo2">--%</div>
+                    <div class="fs-3">Pulso: <span id="pulso">--</span> bpm</div>
+                    <div class="mt-2" id="estadoOximetro">--</div>
+                    <small id="ultimaOximetro" class="text-muted">--</small>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-6">
+            <div class="card shadow-sm">
+                <div class="card-header fw-bold">Postura WT901</div>
+                <div class="card-body text-center">
+                    <div class="display-5 fw-bold" id="postura">--</div>
+                    <div class="mt-3">
+                        Pitch: <span id="pitch">--</span><br>
+                        Roll: <span id="roll">--</span><br>
+                        Yaw: <span id="yaw">--</span>
+                    </div>
+                    <div class="mt-2" id="estadoWt901">--</div>
+                    <small id="ultimaWt901" class="text-muted">--</small>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="card shadow-sm mt-3">
+        <div class="card-header fw-bold">JSON actual</div>
+        <div class="card-body">
+            <pre id="json" class="mb-0 small">Cargando...</pre>
+        </div>
+    </div>
+
+</div>
+
+<script>
+async function cargarEstado() {
+    try {
+        const resp = await fetch('/estado', { cache: 'no-store' });
+        const data = await resp.json();
+
+        document.getElementById('spo2').innerText =
+            data.oximetro.spo2 !== null ? data.oximetro.spo2 + '%' : '--%';
+
+        document.getElementById('pulso').innerText =
+            data.oximetro.pulso ?? '--';
+
+        document.getElementById('estadoOximetro').innerText =
+            data.oximetro.conectado ? 'Conectado' : 'Reconectando / sin señal';
+
+        document.getElementById('ultimaOximetro').innerText =
+            data.segundosUltimaLecturaOximetro !== null
+                ? `Última lectura hace ${data.segundosUltimaLecturaOximetro}s`
+                : 'Sin lectura';
+
+        document.getElementById('postura').innerText =
+            data.wt901.posicion ?? '--';
+
+        document.getElementById('pitch').innerText =
+            data.wt901.pitch?.toFixed(2) ?? '--';
+
+        document.getElementById('roll').innerText =
+            data.wt901.roll?.toFixed(2) ?? '--';
+
+        document.getElementById('yaw').innerText =
+            data.wt901.yaw?.toFixed(2) ?? '--';
+
+        document.getElementById('estadoWt901').innerText =
+            data.wt901.conectado ? 'Conectado' : 'Reconectando / sin señal';
+
+        document.getElementById('ultimaWt901').innerText =
+            data.segundosUltimaLecturaWt901 !== null
+                ? `Última lectura hace ${data.segundosUltimaLecturaWt901}s`
+                : 'Sin lectura';
+
+        const alerta = document.getElementById('alerta');
+        alerta.className = 'alert text-center fs-4 fw-bold';
+
+        if (data.nivelAlerta === 'OK') {
+            alerta.classList.add('alert-success');
+            alerta.innerText = 'OK - Sin alertas';
+        } else if (data.nivelAlerta === 'SUPINO') {
+            alerta.classList.add('alert-warning');
+            alerta.innerText = 'ALERTA: Boca arriba';
+        } else if (data.nivelAlerta.includes('SPO2')) {
+            alerta.classList.add('alert-danger');
+            alerta.innerText = 'ALERTA: Saturación baja';
+        } else {
+            alerta.classList.add('alert-secondary');
+            alerta.innerText = 'ALERTA: ' + data.nivelAlerta;
+        }
+
+        document.getElementById('json').innerText =
+            JSON.stringify(data, null, 2);
+
+    } catch (e) {
+        const alerta = document.getElementById('alerta');
+        alerta.className = 'alert alert-danger text-center fs-4 fw-bold';
+        alerta.innerText = 'No se pudo conectar con la API';
+    }
+}
+
+cargarEstado();
+setInterval(cargarEstado, 1000);
+</script>
+
+</body>
+</html>
