@@ -42,6 +42,7 @@ public class RingWorker : BackgroundService
     private const int DelayBetweenMeasurementsMs = 10000;
 
     private int _reconnectFailures = 0;
+    private int _emptyMeasurementCycles = 0;
 
     public RingWorker(MonitorStateStore store, DeviceSelectionStore selectionStore, ILogger<RingWorker> logger)
     {
@@ -85,7 +86,17 @@ public class RingWorker : BackgroundService
                     // Por eso se espera más tiempo y el watchdog usa última comunicación BLE, no última lectura válida.
                     var completedTask = await Task.WhenAny(_measurementCompleted.Task, Task.Delay(TimeSpan.FromSeconds(MeasurementTimeoutSeconds), stoppingToken));
                     if (completedTask != _measurementCompleted.Task)
-                        _logger.LogWarning("Ring: medición sin resultado clínico válido dentro de {Seconds}s; se mantiene conectado y se intentará otra medición", MeasurementTimeoutSeconds);
+                    {
+                        _emptyMeasurementCycles++;
+
+                        _logger.LogWarning(
+                            "Ring: medición sin resultado clínico válido dentro de {Seconds}s. Ciclos vacíos={Cycles}",
+                            MeasurementTimeoutSeconds,
+                            _emptyMeasurementCycles);
+
+                        if (_emptyMeasurementCycles >= 2)
+                            throw new Exception("Ring conectado pero sin datos clínicos válidos por 2 ciclos");
+                    }
 
                     if (_lastData != DateTime.MinValue && DateTime.Now.Subtract(_lastData).TotalSeconds > WatchdogSeconds)
                         throw new Exception($"Ring sin comunicación BLE por más de {WatchdogSeconds} segundos");
@@ -443,6 +454,7 @@ public class RingWorker : BackgroundService
 
         _lastData = DateTime.Now;
         _validReadingCount++;
+        _emptyMeasurementCycles = 0;
 
         _store.UpdateRingMeasurement(spo2, pulse, estado, metric);
         _measurementCompleted?.TrySetResult(true);
