@@ -9,6 +9,7 @@ public class OximetroWorker : BackgroundService
 {
     private readonly MonitorStateStore _store;
     private readonly ILogger<OximetroWorker> _logger;
+    private readonly DeviceSelectionStore _selectionStore;
 
     private BluetoothLEAdvertisementWatcher? _watcher;
     private BluetoothLEDevice? _device;
@@ -21,9 +22,11 @@ public class OximetroWorker : BackgroundService
 
     public OximetroWorker(
         MonitorStateStore store,
+        DeviceSelectionStore selectionStore,
         ILogger<OximetroWorker> logger)
     {
         _store = store;
+        _selectionStore = selectionStore;
         _logger = logger;
     }
 
@@ -35,10 +38,27 @@ public class OximetroWorker : BackgroundService
         {
             try
             {
+                if (!_selectionStore.IsOximetroEnabled)
+                {
+                    Cleanup();
+                    _lastData = DateTime.MinValue;
+                    _store.SetOximetroDisabled();
+                    await Task.Delay(1000, stoppingToken);
+                    continue;
+                }
+
                 await ConnectAndListenAsync(stoppingToken);
 
                 while (!stoppingToken.IsCancellationRequested)
                 {
+                    if (!_selectionStore.IsOximetroEnabled)
+                    {
+                        Cleanup();
+                        _lastData = DateTime.MinValue;
+                        _store.SetOximetroDisabled();
+                        break;
+                    }
+
                     if (_lastData != DateTime.MinValue &&
                         DateTime.Now.Subtract(_lastData).TotalSeconds > 30)
                     {

@@ -2,6 +2,7 @@
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Storage.Streams;
 
 namespace MonitorPapa.Api.Services;
 
@@ -9,19 +10,49 @@ public class Wt901Worker : BackgroundService
 {
     private readonly MonitorStateStore _store;
     private readonly ILogger<Wt901Worker> _logger;
+    private readonly DeviceSelectionStore _selectionStore;
 
     private BluetoothLEAdvertisementWatcher? _watcher;
     private BluetoothLEDevice? _device;
     private GattCharacteristic? _notifyCharacteristic;
+    private GattCharacteristic? _writeCharacteristic;
 
     private DateTime _lastData = DateTime.MinValue;
     private DateTime _lastLog = DateTime.MinValue;
+    private DateTime _lastBatteryRequest = DateTime.MinValue;
+    private DateTime _lastUnknownFrameLog = DateTime.MinValue;
+    private DateTime _pendingReadRegisterAt = DateTime.MinValue;
+
+    private readonly object _rxLock = new();
+    private readonly List<byte> _rxBuffer = new();
+
+    // En protocolo normal WitMotion, algunas respuestas de lectura pueden venir como 55-5F
+    // y otras como 55-71. Guardamos cuál registro acabamos de pedir.
+    private int? _pendingReadRegister;
+
+    private const int WatchdogSeconds = 30;
+    private const int RegisterBatVal = 0x5C;
+
+    // Comandos WitMotion / WT901
+    private static readonly byte[] UnlockCommand = { 0xFF, 0xAA, 0x69, 0x88, 0xB5 };
+
+    // RRATE = registro 0x03
+    // 0x03 = 1 Hz
+    // 0x05 = 5 Hz
+    // 0x06 = 10 Hz
+    private static readonly byte[] SetRate5HzCommand = { 0xFF, 0xAA, 0x03, 0x05, 0x00 };
+
+    // Read register: FF AA 27 [REG_LOW] [REG_HIGH]
+    // BATVAL = 0x5C según SDK WitMotion
+    private static readonly byte[] ReadBatteryCommand = { 0xFF, 0xAA, 0x27, 0x5C, 0x00 };
 
     public Wt901Worker(
         MonitorStateStore store,
+        DeviceSelectionStore selectionStore,
         ILogger<Wt901Worker> logger)
     {
         _store = store;
+        _selectionStore = selectionStore;
         _logger = logger;
     }
 
@@ -33,14 +64,38 @@ public class Wt901Worker : BackgroundService
         {
             try
             {
+                if (!_selectionStore.IsWt901Enabled)
+                {
+                    Cleanup();
+                    _lastData = DateTime.MinValue;
+                    _store.SetWt901Disabled();
+                    await Task.Delay(1000, stoppingToken);
+                    continue;
+                }
+
                 await ConnectAndListenAsync(stoppingToken);
 
                 while (!stoppingToken.IsCancellationRequested)
                 {
-                    if (_lastData != DateTime.MinValue &&
-                        DateTime.Now.Subtract(_lastData).TotalSeconds > 30)
+                    if (!_selectionStore.IsWt901Enabled)
                     {
-                        throw new Exception("WT901 sin datos por más de 10 segundos");
+                        Cleanup();
+                        _lastData = DateTime.MinValue;
+                        _store.SetWt901Disabled();
+                        break;
+                    }
+
+                    if (_lastData != DateTime.MinValue &&
+                        DateTime.Now.Subtract(_lastData).TotalSeconds > WatchdogSeconds)
+                    {
+                        throw new Exception($"WT901 sin datos por más de {WatchdogSeconds} segundos");
+                    }
+
+                    // Pedimos batería cada 60 segundos. Si el modelo responde, se actualizará en el parser.
+                    if (_writeCharacteristic != null &&
+                        DateTime.Now.Subtract(_lastBatteryRequest).TotalSeconds >= 60)
+                    {
+                        await RequestBatteryAsync("Leer batería BATVAL 0x5C", stoppingToken);
                     }
 
                     await Task.Delay(1000, stoppingToken);
@@ -104,6 +159,33 @@ public class Wt901Worker : BackgroundService
 
         var service = servicesResult.Services[0];
 
+        await ConfigureNotifyAsync(service, token);
+        await ConfigureWriteAsync(service, token);
+
+        _lastData = DateTime.Now;
+        _lastBatteryRequest = DateTime.MinValue;
+        _pendingReadRegister = null;
+        _pendingReadRegisterAt = DateTime.MinValue;
+
+        lock (_rxLock)
+        {
+            _rxBuffer.Clear();
+        }
+
+        _logger.LogInformation("Notify activado correctamente en WT901");
+
+        // Primero bajamos a 5 Hz. Esto NO guarda permanente; se aplica a la sesión.
+        await WriteWt901CommandAsync(UnlockCommand, "Unlock WT901", token);
+        await Task.Delay(200, token);
+        await WriteWt901CommandAsync(SetRate5HzCommand, "Set RRATE 5 Hz", token);
+
+        // Pedimos batería una vez al conectar.
+        await Task.Delay(300, token);
+        await RequestBatteryAsync("Leer batería inicial BATVAL 0x5C", token);
+    }
+
+    private async Task ConfigureNotifyAsync(GattDeviceService service, CancellationToken token)
+    {
         var charsResult = await service.GetCharacteristicsForUuidAsync(
             Wt901BleConfig.NotifyCharacteristicUuid,
             BluetoothCacheMode.Uncached);
@@ -124,10 +206,64 @@ public class Wt901Worker : BackgroundService
         {
             throw new Exception($"No se pudo activar Notify en WT901. Status: {status}");
         }
+    }
 
-        _lastData = DateTime.Now;
+    private async Task ConfigureWriteAsync(GattDeviceService service, CancellationToken token)
+    {
+        var charsResult = await service.GetCharacteristicsForUuidAsync(
+            Wt901BleConfig.WriteCharacteristicUuid,
+            BluetoothCacheMode.Uncached);
 
-        _logger.LogInformation("Notify activado correctamente en WT901");
+        if (charsResult.Status != GattCommunicationStatus.Success ||
+            charsResult.Characteristics.Count == 0)
+        {
+            throw new Exception($"No se encontró característica Write FFE9. Status: {charsResult.Status}");
+        }
+
+        _writeCharacteristic = charsResult.Characteristics[0];
+
+        _logger.LogInformation(
+            "WT901 Write encontrada: {Uuid} | Properties={Properties}",
+            _writeCharacteristic.Uuid,
+            _writeCharacteristic.CharacteristicProperties);
+
+        await Task.CompletedTask;
+    }
+
+    private async Task RequestBatteryAsync(string description, CancellationToken token)
+    {
+        _pendingReadRegister = RegisterBatVal;
+        _pendingReadRegisterAt = DateTime.Now;
+        _lastBatteryRequest = DateTime.Now;
+
+        await WriteWt901CommandAsync(ReadBatteryCommand, description, token);
+    }
+
+    private async Task WriteWt901CommandAsync(byte[] command, string description, CancellationToken token)
+    {
+        if (_writeCharacteristic == null)
+            throw new Exception($"No se puede enviar comando WT901 '{description}': característica Write no inicializada");
+
+        using var writer = new DataWriter();
+        writer.WriteBytes(command);
+
+        // En muchos BLE UART de WitMotion funciona mejor WriteWithoutResponse.
+        var option = _writeCharacteristic.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
+            ? GattWriteOption.WriteWithoutResponse
+            : GattWriteOption.WriteWithResponse;
+
+        var status = await _writeCharacteristic.WriteValueAsync(writer.DetachBuffer(), option)
+            .AsTask(token);
+
+        if (status != GattCommunicationStatus.Success)
+        {
+            throw new Exception($"Falló comando WT901 '{description}'. Status: {status}");
+        }
+
+        _logger.LogInformation(
+            "Comando WT901 enviado: {Description} | {Hex}",
+            description,
+            BitConverter.ToString(command));
     }
 
     private async Task<ulong> FindWt901Async(CancellationToken token)
@@ -194,58 +330,270 @@ public class Wt901Worker : BackgroundService
         {
             byte[] data = args.CharacteristicValue.ToArray();
 
-            if (data.Length >= 20 && data[0] == 0x55 && data[1] == 0x61)
-            {
-                short axRaw = BitConverter.ToInt16(data, 2);
-                short ayRaw = BitConverter.ToInt16(data, 4);
-                short azRaw = BitConverter.ToInt16(data, 6);
-
-                short wxRaw = BitConverter.ToInt16(data, 8);
-                short wyRaw = BitConverter.ToInt16(data, 10);
-                short wzRaw = BitConverter.ToInt16(data, 12);
-
-                short rollRaw = BitConverter.ToInt16(data, 14);
-                short pitchRaw = BitConverter.ToInt16(data, 16);
-                short yawRaw = BitConverter.ToInt16(data, 18);
-
-                double roll = rollRaw / 32768.0 * 180.0;
-                double pitch = pitchRaw / 32768.0 * 180.0;
-                double yaw = yawRaw / 32768.0 * 180.0;
-
-                _lastData = DateTime.Now;
-
-                _store.UpdateWt901(pitch, roll, yaw);
-
-                if (DateTime.Now.Subtract(_lastLog).TotalSeconds >= 2)
-                {
-                    _lastLog = DateTime.Now;
-
-                    _logger.LogInformation(
-                        "WT901 ANGULOS -> Pitch={Pitch:F2} Roll={Roll:F2} Yaw={Yaw:F2}",
-                        pitch,
-                        roll,
-                        yaw);
-                }
-
-                return;
-            }
-
-            string hex = BitConverter.ToString(data);
-
             _lastData = DateTime.Now;
 
-            if (DateTime.Now.Subtract(_lastLog).TotalSeconds >= 2)
+            if (data.Length == 0)
+                return;
+
+            // Algunos WT901 BLE envían un paquete combinado de 20 bytes:
+            // 55 61 + acc(6) + gyro(6) + angle(6)
+            // Lo manejamos antes del parser de frames de 11 bytes.
+            if (data.Length >= 20 && data[0] == 0x55 && data[1] == 0x61)
             {
-                _lastLog = DateTime.Now;
-                //_logger.LogInformation("WT901 DATA: {Hex}", hex);
+                ParseCombinedAnglePacket(data);
+
+                if (data.Length == 20)
+                    return;
             }
 
-            // En el siguiente paso decodificaremos Pitch/Roll/Yaw.
-            // Por ahora solo validamos que llegan datos reales.
+            ProcessReceivedBytes(data);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error leyendo datos WT901");
+        }
+    }
+
+    private void ProcessReceivedBytes(byte[] data)
+    {
+        lock (_rxLock)
+        {
+            _rxBuffer.AddRange(data);
+
+            // Evita crecimiento infinito si llega basura BLE.
+            if (_rxBuffer.Count > 512)
+            {
+                _logger.LogWarning(
+                    "WT901 RX buffer excedió 512 bytes. Se limpia. Último paquete={Hex}",
+                    BitConverter.ToString(data));
+
+                _rxBuffer.Clear();
+                return;
+            }
+
+            while (true)
+            {
+                int start = _rxBuffer.IndexOf(0x55);
+
+                if (start < 0)
+                {
+                    if (_rxBuffer.Count > 0)
+                        LogUnknownRaw("WT901 descartando bytes sin cabecera 55", _rxBuffer.ToArray());
+
+                    _rxBuffer.Clear();
+                    return;
+                }
+
+                if (start > 0)
+                {
+                    var discarded = _rxBuffer.Take(start).ToArray();
+                    _rxBuffer.RemoveRange(0, start);
+                    LogUnknownRaw("WT901 descartando basura antes de cabecera 55", discarded);
+                }
+
+                // Protocolo normal WitMotion: frames de 11 bytes:
+                // 55 [tipo] [8 bytes payload] [checksum]
+                if (_rxBuffer.Count < 11)
+                    return;
+
+                byte[] frame = _rxBuffer.Take(11).ToArray();
+                byte type = frame[1];
+
+                bool checksumOk = IsValidWitChecksum(frame);
+
+                // Caso observado en tu log:
+                // 55-71-5C-00-00-00-00-00-00-00-00
+                // Viene como respuesta de registro, pero no respeta el checksum estándar.
+                // Para 55-71 aceptamos el frame completo si byte[2] trae el registro pedido.
+                if (!checksumOk)
+                {
+                    if (type == 0x71)
+                    {
+                        _rxBuffer.RemoveRange(0, 11);
+                        HandleWitFrame(frame);
+                        continue;
+                    }
+
+                    LogUnknownRaw("WT901 frame con checksum inválido; se desplaza 1 byte", frame);
+                    _rxBuffer.RemoveAt(0);
+                    continue;
+                }
+
+                _rxBuffer.RemoveRange(0, 11);
+                HandleWitFrame(frame);
+            }
+        }
+    }
+
+    private static bool IsValidWitChecksum(byte[] frame)
+    {
+        if (frame.Length != 11)
+            return false;
+
+        int sum = 0;
+        for (int i = 0; i < 10; i++)
+            sum += frame[i];
+
+        return (byte)sum == frame[10];
+    }
+
+    private void HandleWitFrame(byte[] frame)
+    {
+        byte type = frame[1];
+
+        switch (type)
+        {
+            case 0x51:
+                // Aceleración. No la usamos por ahora.
+                break;
+
+            case 0x52:
+                // Giroscopio. No lo usamos por ahora.
+                break;
+
+            case 0x53:
+                ParseAnglePacket(frame);
+                break;
+
+            case 0x5F:
+                ParseRegisterReadPacket55_5F(frame);
+                break;
+
+            case 0x71:
+                ParseRegisterReadPacket55_71(frame);
+                break;
+
+            default:
+                LogUnknownRaw($"WT901 frame 55-{type:X2} recibido pero no interpretado", frame);
+                break;
+        }
+    }
+
+    private void ParseCombinedAnglePacket(byte[] data)
+    {
+        short rollRaw = BitConverter.ToInt16(data, 14);
+        short pitchRaw = BitConverter.ToInt16(data, 16);
+        short yawRaw = BitConverter.ToInt16(data, 18);
+
+        double roll = rollRaw / 32768.0 * 180.0;
+        double pitch = pitchRaw / 32768.0 * 180.0;
+        double yaw = yawRaw / 32768.0 * 180.0;
+
+        _store.UpdateWt901(pitch, roll, yaw);
+
+        LogAngles(pitch, roll, yaw);
+    }
+
+    private void ParseAnglePacket(byte[] frame)
+    {
+        // Frame 55 53:
+        // byte 2-3 = Roll, byte 4-5 = Pitch, byte 6-7 = Yaw, little endian.
+        short rollRaw = BitConverter.ToInt16(frame, 2);
+        short pitchRaw = BitConverter.ToInt16(frame, 4);
+        short yawRaw = BitConverter.ToInt16(frame, 6);
+
+        double roll = rollRaw / 32768.0 * 180.0;
+        double pitch = pitchRaw / 32768.0 * 180.0;
+        double yaw = yawRaw / 32768.0 * 180.0;
+
+        _store.UpdateWt901(pitch, roll, yaw);
+
+        LogAngles(pitch, roll, yaw);
+    }
+
+    private void ParseRegisterReadPacket55_5F(byte[] frame)
+    {
+        // Frame normal WitMotion 55 5F:
+        // El primer valor leído queda en bytes 2-3 little endian.
+        // La respuesta normalmente NO incluye el número de registro; usamos _pendingReadRegister.
+        ushort value0 = BitConverter.ToUInt16(frame, 2);
+        ushort value1 = BitConverter.ToUInt16(frame, 4);
+        ushort value2 = BitConverter.ToUInt16(frame, 6);
+        ushort value3 = BitConverter.ToUInt16(frame, 8);
+
+        int? pending = _pendingReadRegister;
+        double secondsSinceRequest = SecondsSincePendingRead();
+
+        _logger.LogInformation(
+            "WT901 REGVALUE 55-5F recibido | PendingReg=0x{PendingReg:X2} | SegDesdeReq={Seconds:F1} | V0={V0} V1={V1} V2={V2} V3={V3} | Hex={Hex}",
+            pending ?? -1,
+            secondsSinceRequest,
+            value0,
+            value1,
+            value2,
+            value3,
+            BitConverter.ToString(frame));
+
+        if (pending == RegisterBatVal && secondsSinceRequest <= 10)
+        {
+            StoreBatteryRaw(value0, "55-5F", frame);
+        }
+    }
+
+    private void ParseRegisterReadPacket55_71(byte[] frame)
+    {
+        // Caso observado:
+        // 55 71 5C 00 00 00 00 00 00 00 00
+        // byte 2 = registro leído, byte 3-4 = valor little endian.
+        int register = frame[2];
+        ushort value = BitConverter.ToUInt16(frame, 3);
+
+        double secondsSinceRequest = SecondsSincePendingRead();
+
+        _logger.LogInformation(
+            "WT901 REGVALUE 55-71 recibido | Reg=0x{Reg:X2} | SegDesdeReq={Seconds:F1} | Value={Value} | Hex={Hex}",
+            register,
+            secondsSinceRequest,
+            value,
+            BitConverter.ToString(frame));
+
+        if (register == RegisterBatVal)
+        {
+            StoreBatteryRaw(value, "55-71", frame);
+        }
+    }
+
+    private double SecondsSincePendingRead()
+    {
+        return _pendingReadRegisterAt == DateTime.MinValue
+            ? double.MaxValue
+            : DateTime.Now.Subtract(_pendingReadRegisterAt).TotalSeconds;
+    }
+
+    private void StoreBatteryRaw(ushort raw, string sourceFrameType, byte[] frame)
+    {
+        _store.UpdateWt901BatteryRaw(raw);
+
+        _logger.LogInformation(
+            "WT901 BATVAL detectado | Raw={Raw} | Registro=0x5C | FrameType={FrameType} | Hex={Hex}",
+            raw,
+            sourceFrameType,
+            BitConverter.ToString(frame));
+
+        _pendingReadRegister = null;
+        _pendingReadRegisterAt = DateTime.MinValue;
+    }
+
+    private void LogAngles(double pitch, double roll, double yaw)
+    {
+        if (DateTime.Now.Subtract(_lastLog).TotalSeconds >= 2)
+        {
+            _lastLog = DateTime.Now;
+
+            _logger.LogInformation(
+                "WT901 ANGULOS -> Pitch={Pitch:F2} Roll={Roll:F2} Yaw={Yaw:F2}",
+                pitch,
+                roll,
+                yaw);
+        }
+    }
+
+    private void LogUnknownRaw(string message, byte[] data)
+    {
+        if (DateTime.Now.Subtract(_lastUnknownFrameLog).TotalSeconds >= 5)
+        {
+            _lastUnknownFrameLog = DateTime.Now;
+            _logger.LogInformation("{Message} | Hex={Hex}", message, BitConverter.ToString(data));
         }
     }
 
@@ -269,6 +617,14 @@ public class Wt901Worker : BackgroundService
             }
 
             _notifyCharacteristic = null;
+            _writeCharacteristic = null;
+            _pendingReadRegister = null;
+            _pendingReadRegisterAt = DateTime.MinValue;
+
+            lock (_rxLock)
+            {
+                _rxBuffer.Clear();
+            }
 
             _device?.Dispose();
             _device = null;

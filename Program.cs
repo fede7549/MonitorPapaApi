@@ -1,47 +1,47 @@
+using MonitorPapa.Api.Models;
 using MonitorPapa.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Host.UseWindowsService();
 
+builder.Services.AddSingleton<DeviceSelectionStore>();
 builder.Services.AddSingleton<MonitorStateStore>();
+
+builder.Services.AddHttpClient("DiscordWebhook");
 
 builder.Services.AddHostedService<OximetroWorker>();
 builder.Services.AddHostedService<Wt901Worker>();
+builder.Services.AddHostedService<RingWorker>();
+builder.Services.AddHostedService<DiscordAlertWorker>();
 
-// Comentar o eliminar este:
-//builder.Services.AddHostedService<BleScannerWorker>();
-
+// Comentar o eliminar este si no se necesita escaneo diagn√≥stico BLE.
+// builder.Services.AddHostedService<BleScannerWorker>();
 
 var app = builder.Build();
 
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
-// Quita o comenta esta lÌnea:
-// app.MapGet("/", () => "Monitor Pap· API funcionando");
+app.MapGet("/api", () => "Monitor Pap√° API funcionando");
 
-app.MapGet("/api", () => "Monitor Pap· API funcionando");
+app.MapGet("/estado", (MonitorStateStore store) => Results.Ok(store.GetSnapshot()));
+app.MapGet("/oximetro", (MonitorStateStore store) => Results.Ok(store.GetSnapshot().Oximetro));
+app.MapGet("/postura", (MonitorStateStore store) => Results.Ok(store.GetSnapshot().Wt901));
+app.MapGet("/ring", (MonitorStateStore store) => Results.Ok(store.GetSnapshot().Ring));
 
-app.MapGet("/estado", (MonitorStateStore store) =>
+app.MapGet("/dispositivos", (DeviceSelectionStore selectionStore) => Results.Ok(selectionStore.GetSnapshot()));
+app.MapPost("/dispositivos", (DeviceSelectionState selection, DeviceSelectionStore selectionStore) =>
 {
-    return Results.Ok(store.GetSnapshot());
-});
-
-app.MapGet("/oximetro", (MonitorStateStore store) =>
-{
-    return Results.Ok(store.GetSnapshot().Oximetro);
+    selectionStore.Update(selection);
+    return Results.Ok(selectionStore.GetSnapshot());
 });
 
 app.MapGet("/test", (MonitorStateStore store) =>
 {
     store.UpdateOximetro(99, 60);
+    store.UpdateRingMeasurement(98, 62, 0, 0);
     return Results.Ok("OK");
-});
-
-app.MapGet("/postura", (MonitorStateStore store) =>
-{
-    return Results.Ok(store.GetSnapshot().Wt901);
 });
 
 app.Run();

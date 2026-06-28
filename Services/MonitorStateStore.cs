@@ -1,4 +1,4 @@
-﻿using MonitorPapa.Api.Models;
+using MonitorPapa.Api.Models;
 
 namespace MonitorPapa.Api.Services;
 
@@ -6,6 +6,12 @@ public class MonitorStateStore
 {
     private readonly object _lock = new();
     private readonly MonitorState _state = new();
+    private readonly DeviceSelectionStore _selectionStore;
+
+    public MonitorStateStore(DeviceSelectionStore selectionStore)
+    {
+        _selectionStore = selectionStore;
+    }
 
     public MonitorState GetSnapshot()
     {
@@ -14,6 +20,7 @@ public class MonitorStateStore
             return new MonitorState
             {
                 Timestamp = DateTime.Now,
+                Dispositivos = _selectionStore.GetSnapshot(),
                 Oximetro = new OximetroState
                 {
                     Conectado = _state.Oximetro.Conectado,
@@ -31,8 +38,27 @@ public class MonitorStateStore
                     Pitch = _state.Wt901.Pitch,
                     Roll = _state.Wt901.Roll,
                     Yaw = _state.Wt901.Yaw,
+                    BatteryRaw = _state.Wt901.BatteryRaw,
+                    UltimaLecturaBateria = _state.Wt901.UltimaLecturaBateria,
                     UltimaLectura = _state.Wt901.UltimaLectura,
                     Error = _state.Wt901.Error
+                },
+                Ring = new RingState
+                {
+                    Conectado = _state.Ring.Conectado,
+                    Estado = _state.Ring.Estado,
+                    Spo2 = _state.Ring.Spo2,
+                    Pulso = _state.Ring.Pulso,
+                    Bateria = _state.Ring.Bateria,
+                    LecturasValidas = _state.Ring.LecturasValidas,
+                    EstadoMedicion = _state.Ring.EstadoMedicion,
+                    MetricaRaw = _state.Ring.MetricaRaw,
+                    UltimaLectura = _state.Ring.UltimaLectura,
+                    UltimaComunicacion = _state.Ring.UltimaComunicacion,
+                    UltimaLecturaBateria = _state.Ring.UltimaLecturaBateria,
+                    EnMedicion = _state.Ring.EnMedicion,
+                    Mac = _state.Ring.Mac,
+                    Error = _state.Ring.Error
                 }
             };
         }
@@ -47,14 +73,108 @@ public class MonitorStateStore
             _state.Oximetro.Pulso = pulso;
             _state.Oximetro.UltimaLectura = DateTime.Now;
             _state.Oximetro.Error = null;
+            _state.Oximetro.Estado = ClasificarSpo2(spo2);
+        }
+    }
 
-            _state.Oximetro.Estado = spo2 switch
-            {
-                >= 94 => "OK",
-                >= 90 => "PRECAUCION",
-                >= 85 => "ALERTA",
-                _ => "CRITICO"
-            };
+    public void UpdateRingMeasurement(int spo2, int pulso, byte estado, byte metricaRaw)
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = true;
+            _state.Ring.Spo2 = spo2;
+            _state.Ring.Pulso = pulso;
+            _state.Ring.EstadoMedicion = estado;
+            _state.Ring.MetricaRaw = metricaRaw;
+            _state.Ring.LecturasValidas++;
+            _state.Ring.UltimaLectura = DateTime.Now;
+            _state.Ring.UltimaComunicacion = DateTime.Now;
+            _state.Ring.EnMedicion = false;
+            _state.Ring.Error = null;
+            _state.Ring.Estado = ClasificarSpo2(spo2);
+        }
+    }
+
+    public void UpdateRingBattery(int bateria)
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = true;
+            _state.Ring.Bateria = bateria;
+            _state.Ring.UltimaLecturaBateria = DateTime.Now;
+            _state.Ring.UltimaComunicacion = DateTime.Now;
+            _state.Ring.Error = null;
+        }
+    }
+
+    public void UpdateRingMac(string mac)
+    {
+        lock (_lock)
+        {
+            _state.Ring.Mac = mac;
+        }
+    }
+
+    public void SetRingConnected()
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = true;
+            _state.Ring.Estado = "CONECTADO";
+            _state.Ring.UltimaComunicacion = DateTime.Now;
+            _state.Ring.EnMedicion = false;
+            _state.Ring.Error = null;
+        }
+    }
+
+    public void SetRingMeasuring()
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = true;
+            _state.Ring.Estado = "MIDIENDO";
+            _state.Ring.EnMedicion = true;
+            _state.Ring.UltimaComunicacion = DateTime.Now;
+            _state.Ring.Error = null;
+        }
+    }
+
+    public void TouchRingCommunication(byte? estadoMedicion = null, byte? metricaRaw = null)
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = true;
+            _state.Ring.UltimaComunicacion = DateTime.Now;
+            _state.Ring.EnMedicion = true;
+            if (_state.Ring.Spo2 == null)
+                _state.Ring.Estado = "MIDIENDO";
+            if (estadoMedicion.HasValue)
+                _state.Ring.EstadoMedicion = estadoMedicion.Value;
+            if (metricaRaw.HasValue)
+                _state.Ring.MetricaRaw = metricaRaw.Value;
+            _state.Ring.Error = null;
+        }
+    }
+
+    public void SetRingError(string error)
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = false;
+            _state.Ring.Estado = "RECONECTANDO";
+            _state.Ring.EnMedicion = false;
+            _state.Ring.Error = error;
+        }
+    }
+
+    public void SetRingDisabled()
+    {
+        lock (_lock)
+        {
+            _state.Ring.Conectado = false;
+            _state.Ring.Estado = "DESHABILITADO";
+            _state.Ring.EnMedicion = false;
+            _state.Ring.Error = null;
         }
     }
 
@@ -73,6 +193,17 @@ public class MonitorStateStore
         }
     }
 
+    public void UpdateWt901BatteryRaw(ushort batteryRaw)
+    {
+        lock (_lock)
+        {
+            _state.Wt901.Conectado = true;
+            _state.Wt901.BatteryRaw = batteryRaw;
+            _state.Wt901.UltimaLecturaBateria = DateTime.Now;
+            _state.Wt901.Error = null;
+        }
+    }
+
     public void SetOximetroError(string error)
     {
         lock (_lock)
@@ -80,6 +211,16 @@ public class MonitorStateStore
             _state.Oximetro.Conectado = false;
             _state.Oximetro.Estado = "RECONECTANDO";
             _state.Oximetro.Error = error;
+        }
+    }
+
+    public void SetOximetroDisabled()
+    {
+        lock (_lock)
+        {
+            _state.Oximetro.Conectado = false;
+            _state.Oximetro.Estado = "DESHABILITADO";
+            _state.Oximetro.Error = null;
         }
     }
 
@@ -93,66 +234,33 @@ public class MonitorStateStore
         }
     }
 
-    private static string CalcularPosicion(double pitch, double roll)
+    public void SetWt901Disabled()
     {
-        // De pie / sentado / levantado al baño
-        if (roll >= 55 && roll <= 125 && pitch > -45 && pitch < 45)
-            return "DE_PIE_O_SENTADO";
-
-        // Boca arriba: roll casi plano, aunque pitch esté algo inclinado
-        if (roll > -25 && roll < 25 && pitch > -45 && pitch < 45)
-            return "BOCA_ARRIBA";
-
-        // Levemente inclinado izquierda
-        if (pitch >= 45 && pitch < 65)
-            return "LEVEMENTE_IZQUIERDA";
-
-        // Levemente inclinado derecha
-        if (pitch <= -45 && pitch > -65)
-            return "LEVEMENTE_DERECHA";
-
-        // Lateral completo izquierda
-        if (pitch >= 65)
-            return "LATERAL_IZQUIERDO";
-
-        // Lateral completo derecha
-        if (pitch <= -65)
-            return "LATERAL_DERECHO";
-
-        // Cabeza abajo / postura anómala
-        if (roll <= -70 && roll >= -120 && pitch > -45 && pitch < 45)
-            return "CABEZA_ABAJO";
-
-        return "INDETERMINADO";
+        lock (_lock)
+        {
+            _state.Wt901.Conectado = false;
+            _state.Wt901.Estado = "DESHABILITADO";
+            _state.Wt901.Error = null;
+        }
     }
 
-    //private static string CalcularPosicion(double pitch, double roll)
-    //{
-    //    // De pie
-    //    if (roll >= 55 && roll <= 125 && pitch > -35 && pitch < 35)
-    //        return "DE_PIE_O_SENTADO";
+    private static string ClasificarSpo2(int spo2) => spo2 switch
+    {
+        >= 94 => "OK",
+        >= 90 => "PRECAUCION",
+        >= 85 => "ALERTA",
+        _ => "CRITICO"
+    };
 
-    //    // Boca arriba
-    //    if (pitch > -20 && pitch < 20 &&
-    //        roll > -20 && roll < 20)
-    //        return "BOCA_ARRIBA";
-
-    //    // Levemente inclinado izquierda
-    //    if (pitch >= 35 && pitch < 60)
-    //        return "LEVEMENTE_IZQUIERDA";
-
-    //    // Levemente inclinado derecha
-    //    if (pitch <= -35 && pitch > -60)
-    //        return "LEVEMENTE_DERECHA";
-
-    //    // Lateral completo izquierda
-    //    if (pitch >= 60)
-    //        return "LATERAL_IZQUIERDO";
-
-    //    // Lateral completo derecha
-    //    if (pitch <= -60)
-    //        return "LATERAL_DERECHO";
-
-    //    return "INDETERMINADO";
-    //}
+    private static string CalcularPosicion(double pitch, double roll)
+    {
+        if (roll >= 55 && roll <= 125 && pitch > -45 && pitch < 45) return "DE_PIE_O_SENTADO";
+        if (roll > -25 && roll < 25 && pitch > -45 && pitch < 45) return "BOCA_ARRIBA";
+        if (pitch >= 45 && pitch < 65) return "LEVEMENTE_IZQUIERDA";
+        if (pitch <= -45 && pitch > -65) return "LEVEMENTE_DERECHA";
+        if (pitch >= 65) return "LATERAL_IZQUIERDO";
+        if (pitch <= -65) return "LATERAL_DERECHO";
+        if (roll <= -70 && roll >= -120 && pitch > -45 && pitch < 45) return "CABEZA_ABAJO";
+        return "INDETERMINADO";
+    }
 }
