@@ -208,6 +208,16 @@ public class RingWorker : BackgroundService
             throw new Exception($"No se pudo activar Notify en ring. Status: {cccd}");
 
         _batteryChar = await TryGetBatteryCharacteristicAsync(servicesResult.Services, token);
+        if (_batteryChar != null)
+        {
+            _logger.LogInformation("Ring: característica estándar de batería encontrada (180F/2A19). Leyendo batería inicial...");
+            await ReadBatteryAsync(token);
+        }
+        else
+        {
+            _logger.LogWarning("Ring: no se encontró característica estándar de batería 180F/2A19");
+        }
+
         _lastData = DateTime.Now;
         _validReadingCount = 0;
         _store.SetRingConnected();
@@ -218,10 +228,25 @@ public class RingWorker : BackgroundService
     {
         var batteryService = services.FirstOrDefault(s => s.Uuid == RingBleConfig.BatteryServiceUuid);
         if (batteryService == null)
+        {
+            _logger.LogWarning("Ring: servicio Battery 180F no encontrado");
             return null;
+        }
 
-        var chars = await batteryService.GetCharacteristicsForUuidAsync(RingBleConfig.BatteryLevelCharacteristicUuid, BluetoothCacheMode.Uncached).AsTask(token);
-        return chars.Status == GattCommunicationStatus.Success ? chars.Characteristics.FirstOrDefault() : null;
+        var chars = await batteryService.GetCharacteristicsForUuidAsync(
+            RingBleConfig.BatteryLevelCharacteristicUuid,
+            BluetoothCacheMode.Uncached).AsTask(token);
+
+        if (chars.Status != GattCommunicationStatus.Success || chars.Characteristics.Count == 0)
+        {
+            _logger.LogWarning(
+                "Ring: no se pudo obtener BatteryLevel 2A19. Status={Status} Count={Count}",
+                chars.Status,
+                chars.Characteristics.Count);
+            return null;
+        }
+
+        return chars.Characteristics[0];
     }
 
     private async Task<DeviceInformation> FindRingAsync(CancellationToken token)
@@ -342,16 +367,42 @@ public class RingWorker : BackgroundService
         if (_batteryChar == null)
             return;
 
-        var result = await _batteryChar.ReadValueAsync(BluetoothCacheMode.Uncached).AsTask(token);
-        if (result.Status != GattCommunicationStatus.Success)
-            return;
+        try
+        {
+            var result = await _batteryChar.ReadValueAsync(BluetoothCacheMode.Uncached).AsTask(token);
+            if (result.Status != GattCommunicationStatus.Success)
+            {
+                _logger.LogWarning("Ring: no se pudo leer batería estándar 180F/2A19. Status={Status}", result.Status);
+                return;
+            }
 
-        var bytes = result.Value.ToArray();
-        if (bytes.Length < 1)
-            return;
+            var bytes = result.Value.ToArray();
+            if (bytes.Length < 1)
+            {
+                _logger.LogWarning("Ring: batería estándar 180F/2A19 respondió sin bytes");
+                return;
+            }
 
-        _lastBatteryRead = DateTime.Now;
-        _store.UpdateRingBattery(bytes[0]);
+            int battery = bytes[0];
+
+            if (battery < 0 || battery > 100)
+            {
+                _logger.LogWarning("Ring: batería estándar fuera de rango. Raw={Raw} Hex={Hex}", battery, ToHex(bytes));
+                return;
+            }
+
+            _lastBatteryRead = DateTime.Now;
+            _store.UpdateRingBattery(battery);
+
+            _logger.LogInformation(
+                "Ring batería estándar 180F/2A19 = {Battery}% | Hex={Hex}",
+                battery,
+                ToHex(bytes));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Ring: error leyendo batería estándar 180F/2A19");
+        }
     }
 
     private async Task SendCommandAsync(byte cmd, byte[]? payload, CancellationToken token)
@@ -398,8 +449,10 @@ public class RingWorker : BackgroundService
                     break;
 
                 case 0x0B:
-                    if (data.Length >= 2)
-                        _store.UpdateRingBattery(data[1]);
+                    // No usar 0x0B para batería del anillo.
+                    // En este modelo la batería confiable viene del servicio estándar BLE 180F/2A19.
+                    // 0x0B puede entregar datos propietarios o valores no comparables y puede sobrescribir el porcentaje real.
+                    _logger.LogDebug("Ring RX 0x0B ignorado para batería. Hex={Hex}", ToHex(data));
                     break;
 
                 case CmdMeasurementPacket:
